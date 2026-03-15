@@ -11,7 +11,57 @@
 typedef struct {
     SDL_Window* window;
     SDL_GPUDevice* device;
+    SDL_GPUGraphicsPipeline* pipeline;    
 } AppState;
+
+static bool createPipeline(AppState *state) {
+    size_t vertSize;
+    void* vertCode = SDL_LoadFile("triangle.vert.hlsl.spv", &vertSize);    
+    if (vertCode == NULL) {
+        SDL_Log("Failed to load vertex shader from disk: %s", SDL_GetError());
+        return false;
+    }
+    size_t fragSize;
+    void* fragCode = SDL_LoadFile("triangle.frag.hlsl.spv", &fragSize);
+
+    if (fragCode == NULL) {
+        SDL_Log("Failed to load fragment shader from disk: %s", SDL_GetError());
+        return false;
+    }
+
+    SDL_GPUShaderCreateInfo vertInfo = {.code = vertCode,
+        .code_size = vertSize,
+        .entrypoint = "main",
+        .format = SDL_GPU_SHADERFORMAT_SPIRV,
+        .stage = SDL_GPU_SHADERSTAGE_VERTEX};
+
+    SDL_GPUShaderCreateInfo fragInfo = {.code = fragCode,
+        .code_size = fragSize,
+        .entrypoint = "main",
+        .format = SDL_GPU_SHADERFORMAT_SPIRV,
+        .stage = SDL_GPU_SHADERSTAGE_FRAGMENT};
+
+    SDL_GPUShader* vertShader = SDL_CreateGPUShader(state->device, &vertInfo);
+    SDL_GPUShader* fragShader = SDL_CreateGPUShader(state->device, &fragInfo);
+
+    SDL_GPUGraphicsPipelineCreateInfo pipInfo = {.target_info.num_color_targets = 1,
+        .target_info.color_target_descriptions =
+            (SDL_GPUColorTargetDescription[]){
+                {.format = SDL_GetGPUSwapchainTextureFormat(state->device, state->window)}},
+        .vertex_shader = vertShader,
+        .fragment_shader = fragShader,
+        .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST};
+
+    state->pipeline = SDL_CreateGPUGraphicsPipeline(state->device, &pipInfo);
+
+    /* Clean up temporary resources */
+    SDL_ReleaseGPUShader(state->device, vertShader);
+    SDL_ReleaseGPUShader(state->device, fragShader);
+    SDL_free(vertCode);
+    SDL_free(fragCode);
+
+    return true;
+}
 
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -30,7 +80,16 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     SDL_ClaimWindowForGPUDevice(state->device, state->window);
     SDL_Log("Initialization complete");
 
+    if (!createPipeline(state)) {
+        return SDL_APP_FAILURE;
+    }
+
     return SDL_APP_CONTINUE;
+}
+
+static void renderPass(AppState *state, SDL_GPURenderPass *pass) {
+    SDL_BindGPUGraphicsPipeline(pass, state->pipeline);
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
 }
 
 SDL_AppResult SDL_AppIterate(void* appstate) {
@@ -45,6 +104,9 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
                 .load_op = SDL_GPU_LOADOP_CLEAR,
                 .store_op = SDL_GPU_STOREOP_STORE};
             SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_info, 1, NULL);
+            if (pass != NULL) {
+                renderPass(state, pass);
+            }
             SDL_EndGPURenderPass(pass);
         }
         SDL_SubmitGPUCommandBuffer(cmd);

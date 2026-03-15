@@ -21,12 +21,37 @@ find_library(SHADERCROSS_LIB NAMES SDL3_shadercross REQUIRED)
 find_path(SHADERCROSS_INCLUDE NAMES SDL3_shadercross/SDL_shadercross.h REQUIRED)
 
 
+find_program(SHADERCROSS_BIN NAMES shadercross REQUIRED)
+set(SHADERS 
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.vert.hlsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.frag.hlsl"
+)
+
+set(SPV_OUTPUTS "")
+
+foreach(SHADER_IN ${SHADERS})
+    # Use NAME instead of NAME_WE to keep '.vert' or '.frag' in the output name
+    get_filename_component(SHADER_NAME ${SHADER_IN} NAME)
+    set(SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/${SHADER_NAME}.spv")
+    
+    add_custom_command(
+        OUTPUT ${SHADER_OUT}
+        COMMAND ${SHADERCROSS_BIN} ${SHADER_IN} -o ${SHADER_OUT}
+        DEPENDS ${SHADER_IN}
+        COMMENT "Compiling shader: ${SHADER_IN}"
+    )
+    list(APPEND SPV_OUTPUTS ${SHADER_OUT})
+endforeach()
+
 # --- Executable ---
 
 add_executable(chum 
     src/main.c
     # src/renderer.c (Add your abstraction files here as you grow)
 )
+
+add_custom_target(chum_shaders ALL DEPENDS ${SPV_OUTPUTS})
+add_dependencies(chum chum_shaders)
 
 # Tell SDL3 we are using the callback system
 target_compile_definitions(chum PRIVATE SDL_MAIN_USE_CALLBACKS)
