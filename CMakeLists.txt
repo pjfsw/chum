@@ -56,10 +56,6 @@ add_dependencies(chum chum_shaders)
 # Tell SDL3 we are using the callback system
 target_compile_definitions(chum PRIVATE SDL_MAIN_USE_CALLBACKS)
 
-target_link_libraries(chum PRIVATE SDL3::SDL3 ${SHADERCROSS_LIB})
-target_include_directories(chum PRIVATE ${SHADERCROSS_INCLUDE})
+target_link_libraries(chum PRIVATE SDL3::SDL3 ${SHADERCROSS_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/extern/cglm/lib/libcglm.a" m)
+target_include_directories(chum PRIVATE ${SHADERCROSS_INCLUDE} "${CMAKE_CURRENT_SOURCE_DIR}/extern/cglm/include")
 
-# --- Shader Automation ---
-
-# In a future step, we can use find_program(SHADERCROSS_EXE sdl3-shadercross)
-# to automate the HLSL -> SPIR-V conversion during the build.

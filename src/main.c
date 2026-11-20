@@ -2,11 +2,21 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+/* Vulkan/SDL_GPU clip-space depth is 0..1 (cglm defaults to OpenGL -1..1) */
+#define CGLM_FORCE_DEPTH_ZERO_TO_ONE
+#include <cglm/cglm.h>
+
 #if __has_include(<SDL3_shadercross/SDL_shadercross.h>)
     #include <SDL3_shadercross/SDL_shadercross.h>
 #else
     #include <SDL3/SDL_shadercross.h>
 #endif
+
+
+typedef struct 
+{
+    mat4 mvp;
+} ShaderMatrices;
 
 typedef struct {
     SDL_Window* window;
@@ -33,7 +43,8 @@ static bool createPipeline(AppState *state) {
         .code_size = vertSize,
         .entrypoint = "main",
         .format = SDL_GPU_SHADERFORMAT_SPIRV,
-        .stage = SDL_GPU_SHADERSTAGE_VERTEX};
+        .stage = SDL_GPU_SHADERSTAGE_VERTEX,
+        .num_uniform_buffers = 1};
 
     SDL_GPUShaderCreateInfo fragInfo = {.code = fragCode,
         .code_size = fragSize,
@@ -42,7 +53,15 @@ static bool createPipeline(AppState *state) {
         .stage = SDL_GPU_SHADERSTAGE_FRAGMENT};
 
     SDL_GPUShader* vertShader = SDL_CreateGPUShader(state->device, &vertInfo);
+    if (vertShader == NULL) {
+        SDL_Log("Failed to create vertex shader: %s", SDL_GetError());
+        return false;
+    }    
     SDL_GPUShader* fragShader = SDL_CreateGPUShader(state->device, &fragInfo);
+    if (fragShader == NULL) {
+        SDL_Log("Failed to create fragment shader: %s", SDL_GetError());
+        return false;
+    }
 
     SDL_GPUGraphicsPipelineCreateInfo pipInfo = {.target_info.num_color_targets = 1,
         .target_info.color_target_descriptions =
@@ -50,7 +69,10 @@ static bool createPipeline(AppState *state) {
                 {.format = SDL_GetGPUSwapchainTextureFormat(state->device, state->window)}},
         .vertex_shader = vertShader,
         .fragment_shader = fragShader,
-        .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST};
+        .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        .rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE,
+        .rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL,        
+    };
 
     state->pipeline = SDL_CreateGPUGraphicsPipeline(state->device, &pipInfo);
 
@@ -87,8 +109,34 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     return SDL_APP_CONTINUE;
 }
 
-static void renderPass(AppState *state, SDL_GPURenderPass *pass) {
+static void renderPass(AppState *state, SDL_GPURenderPass *pass, SDL_GPUCommandBuffer *cmd) {
+    ShaderMatrices data;
+
+mat4 model = GLM_MAT4_IDENTITY_INIT;
+    mat4 view, proj;
+
+    /* Projection: Vulkan/SDL_GPU clip-space depth is 0..1, see CGLM_FORCE_DEPTH_ZERO_TO_ONE above.
+       No Y flip needed: SDL_GPU already presents a Y-up NDC on every backend. */
+    int w = 1280, h = 720;
+    SDL_GetWindowSizeInPixels(state->window, &w, &h);
+    glm_perspective(glm_rad(45.0f), (float)w / (float)(h > 0 ? h : 1), 0.1f, 100.0f, proj);
+
+    /* View */
+    glm_lookat((vec3){0.0f, 0.0f, 3.0f}, (vec3){0.0f, 0.0f, 0.0f}, (vec3){0.0f, 1.0f, 0.0f}, view);
+
+    /* Model: spin around Y */
+    float time = (float)SDL_GetTicks() / 1000.0f;
+    glm_rotate(model, time, (vec3){0.0f, 1.0f, 0.0f});
+
+    /* mvp = proj * view * model */
+    glm_mat4_mul(proj, view, data.mvp);
+    glm_mat4_mul(data.mvp, model, data.mvp);
+
     SDL_BindGPUGraphicsPipeline(pass, state->pipeline);
+
+    /* Push the matrix to the Vertex Shader stage, slot 0 */
+    SDL_PushGPUVertexUniformData(cmd, 0, &data, sizeof(ShaderMatrices));
+
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
 }
 
@@ -105,7 +153,7 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
                 .store_op = SDL_GPU_STOREOP_STORE};
             SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_info, 1, NULL);
             if (pass != NULL) {
-                renderPass(state, pass);
+                renderPass(state, pass, cmd);
             }
             SDL_EndGPURenderPass(pass);
         }
