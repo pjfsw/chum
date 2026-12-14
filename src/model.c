@@ -181,22 +181,36 @@ static SDL_GPUTexture* uploadTexture(SDL_GPUDevice* device, const void* pixels, 
     return texture;
 }
 
-/* Decodes one glTF texture into a GPU texture. Only images embedded in the file
-   (all .glb exports) are supported. Returns NULL if there is no usable image. */
-static SDL_GPUTexture* loadTexture(SDL_GPUDevice* device, const cgltf_texture* tex, const char* what,
-                                   SDL_GPUTextureFormat format) {
-    if (tex == NULL || tex->image == NULL) {
-        return NULL;
-    }
-    const cgltf_buffer_view* view = tex->image->buffer_view;
-    if (view == NULL || view->buffer->data == NULL) {
-        SDL_Log("%s image is not embedded (uri '%s'), skipping", what, tex->image->uri ? tex->image->uri : "?");
-        return NULL;
-    }
+/* Cheap statistics over a decoded RGBA8 image, used to spot mask-style "occlusion" data */
+typedef struct {
+    float greenMin, greenMax;   /* roughness range for a metal/rough texture */
+    float redBlackFraction;     /* share of red values that are ~0 */
+    float redWhiteFraction;     /* share of red values that are ~1 */
+} TextureStats;
 
-    /* SDL_image detects PNG/JPEG from the bytes */
-    const Uint8* bytes = (const Uint8*)view->buffer->data + view->offset;
-    SDL_Surface* decoded = IMG_Load_IO(SDL_IOFromConstMem(bytes, view->size), true);
+static void computeStats(const SDL_Surface* rgba, TextureStats* stats) {
+    const Uint8* px = rgba->pixels;
+    size_t count = (size_t)rgba->w * (size_t)rgba->h;
+    size_t step = count > 65536 ? count / 65536 : 1;  /* ~64k samples is plenty */
+    Uint8 gmin = 255, gmax = 0;
+    size_t black = 0, white = 0, samples = 0;
+    for (size_t i = 0; i < count; i += step, samples++) {
+        Uint8 r = px[i * 4 + 0], g = px[i * 4 + 1];
+        gmin = SDL_min(gmin, g);
+        gmax = SDL_max(gmax, g);
+        black += (r < 13);
+        white += (r > 242);
+    }
+    stats->greenMin = gmin / 255.0f;
+    stats->greenMax = gmax / 255.0f;
+    stats->redBlackFraction = samples ? (float)black / (float)samples : 0.0f;
+    stats->redWhiteFraction = samples ? (float)white / (float)samples : 0.0f;
+}
+
+/* Decodes an image (PNG/JPEG, detected from the bytes) into a GPU texture. Closes io. */
+static SDL_GPUTexture* textureFromIO(SDL_GPUDevice* device, SDL_IOStream* io, const char* what,
+                                     SDL_GPUTextureFormat format, TextureStats* stats) {
+    SDL_Surface* decoded = IMG_Load_IO(io, true);
     if (decoded == NULL) {
         SDL_Log("Failed to decode %s image: %s", what, SDL_GetError());
         return NULL;
@@ -213,6 +227,9 @@ static SDL_GPUTexture* loadTexture(SDL_GPUDevice* device, const cgltf_texture* t
     /* The GPU upload expects tightly packed rows */
     SDL_GPUTexture* texture = NULL;
     if (rgba->pitch == rgba->w * 4) {
+        if (stats != NULL) {
+            computeStats(rgba, stats);
+        }
         texture = uploadTexture(device, rgba->pixels, (Uint32)rgba->w, (Uint32)rgba->h, format);
         if (texture != NULL) {
             SDL_Log("%s texture: %dx%d", what, rgba->w, rgba->h);
@@ -224,6 +241,45 @@ static SDL_GPUTexture* loadTexture(SDL_GPUDevice* device, const cgltf_texture* t
     return texture;
 }
 
+/* Decodes one glTF texture into a GPU texture. Only images embedded in the file
+   (all .glb exports) are supported. Returns NULL if there is no usable image. */
+static SDL_GPUTexture* loadTexture(SDL_GPUDevice* device, const cgltf_texture* tex, const char* what,
+                                   SDL_GPUTextureFormat format, TextureStats* stats) {
+    if (tex == NULL || tex->image == NULL) {
+        return NULL;
+    }
+    const cgltf_buffer_view* view = tex->image->buffer_view;
+    if (view == NULL || view->buffer->data == NULL) {
+        SDL_Log("%s image is not embedded (uri '%s'), skipping", what, tex->image->uri ? tex->image->uri : "?");
+        return NULL;
+    }
+    const Uint8* bytes = (const Uint8*)view->buffer->data + view->offset;
+    return textureFromIO(device, SDL_IOFromConstMem(bytes, view->size), what, format, stats);
+}
+
+/* Optional gloss mask next to the model: "objects/head.glb" -> "objects/head_gloss.png".
+   A grayscale image in the model's UV layout, white where the surface should look wet. */
+static SDL_GPUTexture* loadGlossMask(SDL_GPUDevice* device, const char* modelPath) {
+    size_t len = SDL_strlen(modelPath);
+    const char* dot = SDL_strrchr(modelPath, '.');
+    size_t stem = dot ? (size_t)(dot - modelPath) : len;
+    char* glossPath = SDL_malloc(stem + sizeof("_gloss.png"));
+    SDL_memcpy(glossPath, modelPath, stem);
+    SDL_memcpy(glossPath + stem, "_gloss.png", sizeof("_gloss.png"));
+
+    SDL_GPUTexture* texture = NULL;
+    if (SDL_GetPathInfo(glossPath, NULL)) {
+        SDL_IOStream* io = SDL_IOFromFile(glossPath, "rb");
+        if (io != NULL) {
+            texture = textureFromIO(device, io, "Gloss mask", SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, NULL);
+        }
+    } else {
+        SDL_Log("No gloss mask (%s)", glossPath);
+    }
+    SDL_free(glossPath);
+    return texture;
+}
+
 static SDL_GPUTexture* solidTexture(SDL_GPUDevice* device, Uint8 r, Uint8 g, Uint8 b, SDL_GPUTextureFormat format) {
     const Uint8 pixel[4] = {r, g, b, 255};
     return uploadTexture(device, pixel, 1, 1, format);
@@ -231,7 +287,7 @@ static SDL_GPUTexture* solidTexture(SDL_GPUDevice* device, Uint8 r, Uint8 g, Uin
 
 /* Loads the textures and factors of the first PBR material.
    Color data (base color) is sRGB-encoded; normals, roughness etc. are plain data. */
-static bool loadMaterial(SDL_GPUDevice* device, const cgltf_data* data, Model* out) {
+static bool loadMaterial(SDL_GPUDevice* device, const cgltf_data* data, const char* path, Model* out) {
     const SDL_GPUTextureFormat srgb = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
     const SDL_GPUTextureFormat linear = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
     ModelMaterial* m = &out->material;
@@ -261,23 +317,39 @@ static bool loadMaterial(SDL_GPUDevice* device, const cgltf_data* data, Model* o
         }
 
         out->textures[MODEL_TEXTURE_BASE_COLOR] =
-            loadTexture(device, pbr->base_color_texture.texture, "Base color", srgb);
+            loadTexture(device, pbr->base_color_texture.texture, "Base color", srgb, NULL);
         out->textures[MODEL_TEXTURE_NORMAL] =
-            loadTexture(device, mat->normal_texture.texture, "Normal", linear);
+            loadTexture(device, mat->normal_texture.texture, "Normal", linear, NULL);
+        TextureStats mrStats = {0};
         out->textures[MODEL_TEXTURE_METAL_ROUGH] =
-            loadTexture(device, pbr->metallic_roughness_texture.texture, "Metal/rough", linear);
+            loadTexture(device, pbr->metallic_roughness_texture.texture, "Metal/rough", linear, &mrStats);
 
         /* Occlusion is usually packed into the same image as metal/rough: share it */
         const cgltf_texture* occ = mat->occlusion_texture.texture;
         const cgltf_texture* mr = pbr->metallic_roughness_texture.texture;
         if (occ != NULL && mr != NULL && occ->image == mr->image && out->textures[MODEL_TEXTURE_METAL_ROUGH]) {
             out->textures[MODEL_TEXTURE_OCCLUSION] = out->textures[MODEL_TEXTURE_METAL_ROUGH];
+
+            /* Constant roughness + a red channel that is mostly hard black AND hard white:
+               not real occlusion (soft gradients, mostly near white) but a hair/skin mask */
+            float blackWhite = mrStats.redBlackFraction + mrStats.redWhiteFraction;
+            out->regionMask = (mrStats.greenMax - mrStats.greenMin) < 0.02f && blackWhite > 0.7f
+                              && mrStats.redBlackFraction > 0.1f && mrStats.redWhiteFraction > 0.1f;
+            SDL_Log("Metal/rough: roughness %.2f..%.2f, occlusion %.0f%% black + %.0f%% white -> %s",
+                    mrStats.greenMin, mrStats.greenMax,
+                    mrStats.redBlackFraction * 100.0f, mrStats.redWhiteFraction * 100.0f,
+                    out->regionMask ? "treating occlusion as hair/skin mask" : "real occlusion");
         } else {
-            out->textures[MODEL_TEXTURE_OCCLUSION] = loadTexture(device, occ, "Occlusion", linear);
+            out->textures[MODEL_TEXTURE_OCCLUSION] = loadTexture(device, occ, "Occlusion", linear, NULL);
         }
     }
 
+    out->textures[MODEL_TEXTURE_GLOSS] = loadGlossMask(device, path);
+
     /* Neutral stand-ins for anything missing */
+    if (out->textures[MODEL_TEXTURE_GLOSS] == NULL) {
+        out->textures[MODEL_TEXTURE_GLOSS] = solidTexture(device, 0, 0, 0, linear);  /* no extra gloss */
+    }
     if (out->textures[MODEL_TEXTURE_BASE_COLOR] == NULL) {
         out->textures[MODEL_TEXTURE_BASE_COLOR] = solidTexture(device, 255, 255, 255, srgb);
     }
@@ -326,7 +398,7 @@ bool loadModel(SDL_GPUDevice* device, const char* path, Model* out) {
     Uint32* indices = SDL_malloc(indexCount * sizeof(Uint32));
     readGeometry(data, vertices, indices, out->boundsMin, out->boundsMax);
 
-    bool materialOk = loadMaterial(device, data, out);
+    bool materialOk = loadMaterial(device, data, path, out);
     cgltf_free(data);
 
     bool ok = uploadBuffers(device, out,

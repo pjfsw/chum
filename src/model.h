@@ -17,6 +17,7 @@ typedef enum {
     MODEL_TEXTURE_NORMAL,       /* tangent-space normal map */
     MODEL_TEXTURE_METAL_ROUGH,  /* G = roughness, B = metallic */
     MODEL_TEXTURE_OCCLUSION,    /* R = ambient occlusion */
+    MODEL_TEXTURE_GLOSS,        /* R = extra gloss (eyes, lips), from an optional <model>_gloss.png */
     MODEL_TEXTURE_COUNT
 } ModelTextureSlot;
 
@@ -42,6 +43,11 @@ typedef struct {
        (occlusion is often packed into the metal/rough image). */
     SDL_GPUTexture* textures[MODEL_TEXTURE_COUNT];
     ModelMaterial material;
+
+    /* True for models (e.g. TRELLIS/Pixal3D output) whose roughness is one constant value and
+       whose "occlusion" channel is really a hard hair (0) / skin (1) mask. The shader then
+       uses that mask to pick hair or skin shading instead of treating it as occlusion. */
+    bool regionMask;
 } Model;
 
 /* Loads every triangle mesh in a .glb/.gltf file into one vertex + index buffer.

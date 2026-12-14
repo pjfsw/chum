@@ -26,6 +26,8 @@ find_program(SHADERCROSS_BIN NAMES shadercross REQUIRED)
 set(SHADERS 
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.vert.hlsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mesh.frag.hlsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadow.vert.hlsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadow.frag.hlsl"
 )
 
 set(SPV_OUTPUTS "")
