@@ -14,8 +14,9 @@
 
 #include "model.h"
 
-/* Relative to the working directory, which is build/ when started via run.sh */
-#define DEFAULT_MODEL_PATH "../objects/sakura.glb"
+/* Model shown when none is given on the command line. Relative to the chum executable
+   (build/), so it is found whatever directory chum is started from. */
+#define DEFAULT_MODEL_PATH "../objects/kokoro.glb"
 
 /* Must match ShaderMatrices in mesh.vert.hlsl */
 typedef struct
@@ -113,6 +114,13 @@ typedef struct {
     SDL_GPUSampler* shadowSampler;
     SDL_GPUTextureFormat shadowFormat;
     bool shadows;          /* S toggles */
+
+    /* Animation: current clip (-1 = rest pose), its time, and the joint palette for this frame,
+       sent to both vertex shaders (slot 1, must match JointParams there) */
+    int clip;
+    float animTime;
+    bool animPaused;
+    mat4 joints[MODEL_MAX_JOINTS];
 } AppState;
 
 /* Classic three-point portrait lighting */
@@ -220,14 +228,26 @@ static void rotateModel(AppState* state, float angle, vec3 axis) {
     glm_quat_normalize(state->modelRotation);
 }
 
-static SDL_GPUShader* loadShader(SDL_GPUDevice* device, const char* path, SDL_GPUShaderStage stage,
+/* Path of a file next to the chum executable (the compiled shaders live in build/ with it).
+   Caller frees the result with SDL_free. */
+static char* pathNextToExecutable(const char* name) {
+    const char* base = SDL_GetBasePath();
+    char* path = NULL;
+    SDL_asprintf(&path, "%s%s", base ? base : "", name);
+    return path;
+}
+
+static SDL_GPUShader* loadShader(SDL_GPUDevice* device, const char* name, SDL_GPUShaderStage stage,
                                  Uint32 numUniformBuffers, Uint32 numSamplers) {
+    char* path = pathNextToExecutable(name);
     size_t size;
     void* code = SDL_LoadFile(path, &size);
     if (code == NULL) {
         SDL_Log("Failed to load shader '%s' from disk: %s", path, SDL_GetError());
+        SDL_free(path);
         return NULL;
     }
+    SDL_free(path);
 
     SDL_GPUShaderCreateInfo info = {.code = code,
         .code_size = size,
@@ -239,14 +259,14 @@ static SDL_GPUShader* loadShader(SDL_GPUDevice* device, const char* path, SDL_GP
 
     SDL_GPUShader* shader = SDL_CreateGPUShader(device, &info);
     if (shader == NULL) {
-        SDL_Log("Failed to create shader '%s': %s", path, SDL_GetError());
+        SDL_Log("Failed to create shader '%s': %s", name, SDL_GetError());
     }
     SDL_free(code);
     return shader;
 }
 
 static bool createPipeline(AppState *state) {
-    SDL_GPUShader* vertShader = loadShader(state->device, "mesh.vert.hlsl.spv", SDL_GPU_SHADERSTAGE_VERTEX, 1, 0);
+    SDL_GPUShader* vertShader = loadShader(state->device, "mesh.vert.hlsl.spv", SDL_GPU_SHADERSTAGE_VERTEX, 2, 0);
     SDL_GPUShader* fragShader = loadShader(state->device, "mesh.frag.hlsl.spv", SDL_GPU_SHADERSTAGE_FRAGMENT, 2, MODEL_TEXTURE_COUNT + 1);
     if (vertShader == NULL || fragShader == NULL) {
         return false;
@@ -272,14 +292,18 @@ static bool createPipeline(AppState *state) {
             .num_vertex_buffers = 1,
             .vertex_buffer_descriptions = (SDL_GPUVertexBufferDescription[]){
                 {.slot = 0, .pitch = sizeof(ModelVertex), .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX}},
-            .num_vertex_attributes = 3,
+            .num_vertex_attributes = 5,
             .vertex_attributes = (SDL_GPUVertexAttribute[]){
                 {.location = 0, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
                  .offset = offsetof(ModelVertex, position)},
                 {.location = 1, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
                  .offset = offsetof(ModelVertex, normal)},
                 {.location = 2, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-                 .offset = offsetof(ModelVertex, uv)}},
+                 .offset = offsetof(ModelVertex, uv)},
+                {.location = 3, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                 .offset = offsetof(ModelVertex, joints)},
+                {.location = 4, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                 .offset = offsetof(ModelVertex, weights)}},
         },
         .vertex_shader = vertShader,
         .fragment_shader = fragShader,
@@ -343,7 +367,7 @@ static bool createShadowResources(AppState* state) {
         return false;
     }
 
-    SDL_GPUShader* vertShader = loadShader(state->device, "shadow.vert.hlsl.spv", SDL_GPU_SHADERSTAGE_VERTEX, 1, 0);
+    SDL_GPUShader* vertShader = loadShader(state->device, "shadow.vert.hlsl.spv", SDL_GPU_SHADERSTAGE_VERTEX, 2, 0);
     SDL_GPUShader* fragShader = loadShader(state->device, "shadow.frag.hlsl.spv", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
     if (vertShader == NULL || fragShader == NULL) {
         return false;
@@ -360,10 +384,14 @@ static bool createShadowResources(AppState* state) {
             .num_vertex_buffers = 1,
             .vertex_buffer_descriptions = (SDL_GPUVertexBufferDescription[]){
                 {.slot = 0, .pitch = sizeof(ModelVertex), .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX}},
-            .num_vertex_attributes = 1,
+            .num_vertex_attributes = 3,
             .vertex_attributes = (SDL_GPUVertexAttribute[]){
                 {.location = 0, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-                 .offset = offsetof(ModelVertex, position)}},
+                 .offset = offsetof(ModelVertex, position)},
+                {.location = 1, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                 .offset = offsetof(ModelVertex, joints)},
+                {.location = 2, .buffer_slot = 0, .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                 .offset = offsetof(ModelVertex, weights)}},
         },
         .vertex_shader = vertShader,
         .fragment_shader = fragShader,
@@ -418,15 +446,55 @@ static bool ensureDepthTexture(AppState* state, Uint32 width, Uint32 height) {
     return true;
 }
 
+static void printUsage(const char* program) {
+    SDL_Log("Usage: %s [--clip NAME] [model.glb]", program);
+    SDL_Log("  Shows a glTF/GLB model. Without a file, shows %s (next to the executable).", DEFAULT_MODEL_PATH);
+    SDL_Log("  --clip NAME  start the animation clip whose name contains NAME (default: idle)");
+    SDL_Log("  An optional <model>_gloss.png next to the model adds wet highlights (eyes, lips).");
+}
+
+/* Clip to start with, from --clip (NULL: idle or the first clip) */
+static const char* startClip = NULL;
+
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
+    /* Command line: options, then an optional model file relative to the current directory */
+    const char* modelArg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (SDL_strcmp(argv[i], "-h") == 0 || SDL_strcmp(argv[i], "--help") == 0) {
+            printUsage(argv[0]);
+            return SDL_APP_SUCCESS;
+        } else if (SDL_strcmp(argv[i], "--clip") == 0 && i + 1 < argc) {
+            startClip = argv[++i];
+        } else if (modelArg == NULL && argv[i][0] != '-') {
+            modelArg = argv[i];
+        } else {
+            printUsage(argv[0]);
+            return SDL_APP_FAILURE;
+        }
+    }
+    char* modelPath = modelArg ? SDL_strdup(modelArg) : pathNextToExecutable(DEFAULT_MODEL_PATH);
+    if (!SDL_GetPathInfo(modelPath, NULL)) {
+        SDL_Log("Model file not found: %s", modelPath);
+        printUsage(argv[0]);
+        SDL_free(modelPath);
+        return SDL_APP_FAILURE;
+    }
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
+        SDL_free(modelPath);
         return SDL_APP_FAILURE;
     }
 
     AppState* state = SDL_calloc(1, sizeof(AppState));
     *appstate = state;
 
-    state->window = SDL_CreateWindow("Chum - Crappy Human Simulation", 1280, 720, SDL_WINDOW_RESIZABLE);
+    /* Window title: "Chum - <file name>" */
+    const char* fileName = SDL_strrchr(modelPath, '/');
+    fileName = fileName ? fileName + 1 : modelPath;
+    char* title = NULL;
+    SDL_asprintf(&title, "Chum - %s", fileName);
+    state->window = SDL_CreateWindow(title ? title : "Chum", 1280, 720, SDL_WINDOW_RESIZABLE);
+    SDL_free(title);
     if (NULL == (state->device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true, NULL))) {
         SDL_Log("Failed to find a GPU: %s", SDL_GetError());
         return SDL_APP_FAILURE;
@@ -462,8 +530,9 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
         return SDL_APP_FAILURE;
     }
 
-    const char* modelPath = argc > 1 ? argv[1] : DEFAULT_MODEL_PATH;
-    if (!loadModel(state->device, modelPath, &state->model)) {
+    bool loaded = loadModel(state->device, modelPath, &state->model);
+    SDL_free(modelPath);
+    if (!loaded) {
         return SDL_APP_FAILURE;
     }
 
@@ -471,6 +540,18 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     resetLights(state);
     state->useOcclusion = true;
     state->shadows = SDL_getenv("CHUM_NO_SHADOWS") == NULL;
+
+    /* Start animated models on their idle clip if they have one */
+    state->clip = modelFindClip(&state->model, startClip ? startClip : "idle");
+    if (startClip != NULL && state->clip < 0) {
+        SDL_Log("No clip matching '%s'", startClip);
+    }
+    if (state->clip < 0 && state->model.clipCount > 0) {
+        state->clip = 0;
+    }
+    if (state->clip >= 0) {
+        SDL_Log("Playing clip '%s'", state->model.clips[state->clip].name);
+    }
     state->useRegionMask = SDL_getenv("CHUM_NO_MASK") == NULL;
     state->autoSpin = true;
     state->lastTicks = SDL_GetTicks();
@@ -480,6 +561,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char** argv) {
     SDL_Log("  R: reset view   Space: toggle spin");
     SDL_Log("  Shift + left drag: move key light   1/2/3: toggle key/fill/rim   +/-: exposure   L: reset lights");
     SDL_Log("  G: toggle hair/skin shading   O: toggle occlusion map   S: toggle shadows");
+    SDL_Log("  N / Shift+N: next / previous animation clip   P: pause animation");
     SDL_Log("  Esc: quit");
     return SDL_APP_CONTINUE;
 }
@@ -520,6 +602,7 @@ static void shadowPass(AppState* state, SDL_GPUCommandBuffer* cmd) {
     const Model* m = &state->model;
     SDL_BindGPUGraphicsPipeline(pass, state->shadowPipeline);
     SDL_PushGPUVertexUniformData(cmd, 0, &data, sizeof(ShadowMatrices));
+    SDL_PushGPUVertexUniformData(cmd, 1, state->joints, sizeof(state->joints));
     SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){.buffer = m->vertexBuffer, .offset = 0}, 1);
     SDL_BindGPUIndexBuffer(pass, &(SDL_GPUBufferBinding){.buffer = m->indexBuffer, .offset = 0},
                            SDL_GPU_INDEXELEMENTSIZE_32BIT);
@@ -552,37 +635,47 @@ static void renderPass(AppState *state, SDL_GPURenderPass *pass, SDL_GPUCommandB
 
     /* Push the matrices to the Vertex Shader stage, slot 0 */
     SDL_PushGPUVertexUniformData(cmd, 0, &data, sizeof(ShaderMatrices));
-
-    /* Lighting happens in world space, where the camera sits at 'eye' */
-    MaterialParams material = {.material = m->material, .encodeSrgb = state->srgbSwapchain ? 0.0f : 1.0f};
-    if (!state->useOcclusion) {
-        material.material.occlusionStrength = 0.0f;
-    }
-    material.regionMask = (m->regionMask && state->useRegionMask) ? 1.0f : 0.0f;
-    /* Model-space up, rotated with the model. Hair falls roughly along it. */
-    vec3 strand;
-    glm_mat4_mulv3(data.model, (vec3){0.0f, 1.0f, 0.0f}, 0.0f, strand);
-    glm_vec3_normalize_to(strand, material.strandDirection);
-    glm_vec3_copy(eye, material.cameraPosition);
-    SDL_PushGPUFragmentUniformData(cmd, 0, &material, sizeof(MaterialParams));
+    SDL_PushGPUVertexUniformData(cmd, 1, state->joints, sizeof(state->joints));
 
     LightParams lights;
     fillLightParams(state, &lights);
     SDL_PushGPUFragmentUniformData(cmd, 1, &lights, sizeof(LightParams));
 
-    /* Material textures in slots 0..3, the shadow map in slot 4 */
-    SDL_GPUTextureSamplerBinding bindings[MODEL_TEXTURE_COUNT + 1];
-    for (int i = 0; i < MODEL_TEXTURE_COUNT; i++) {
-        bindings[i] = (SDL_GPUTextureSamplerBinding){.texture = m->textures[i], .sampler = state->sampler};
-    }
-    bindings[MODEL_TEXTURE_COUNT] = (SDL_GPUTextureSamplerBinding){.texture = state->shadowMap,
-                                                                   .sampler = state->shadowSampler};
-    SDL_BindGPUFragmentSamplers(pass, 0, bindings, MODEL_TEXTURE_COUNT + 1);
-
     SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){.buffer = m->vertexBuffer, .offset = 0}, 1);
     SDL_BindGPUIndexBuffer(pass, &(SDL_GPUBufferBinding){.buffer = m->indexBuffer, .offset = 0},
                            SDL_GPU_INDEXELEMENTSIZE_32BIT);
-    SDL_DrawGPUIndexedPrimitives(pass, m->indexCount, 1, 0, 0, 0);
+
+    /* Per-frame parts of the material parameters. Lighting happens in world space, where the
+       camera sits at 'eye'. Model-space up, rotated with the model: hair falls roughly along it. */
+    MaterialParams material = {.encodeSrgb = state->srgbSwapchain ? 0.0f : 1.0f};
+    vec3 strand;
+    glm_mat4_mulv3(data.model, (vec3){0.0f, 1.0f, 0.0f}, 0.0f, strand);
+    glm_vec3_normalize_to(strand, material.strandDirection);
+    glm_vec3_copy(eye, material.cameraPosition);
+
+    /* One draw per submesh, each with its own material: textures in slots 0..4,
+       the shadow map in slot 5 */
+    SDL_GPUTextureSamplerBinding bindings[MODEL_TEXTURE_COUNT + 1];
+    bindings[MODEL_TEXTURE_COUNT] = (SDL_GPUTextureSamplerBinding){.texture = state->shadowMap,
+                                                                   .sampler = state->shadowSampler};
+    for (Uint32 s = 0; s < m->submeshCount; s++) {
+        const ModelSubmesh* sub = &m->submeshes[s];
+        const ModelMaterialData* mat = &m->materials[sub->material];
+
+        material.material = mat->factors;
+        if (!state->useOcclusion) {
+            material.material.occlusionStrength = 0.0f;
+        }
+        material.regionMask = (mat->regionMask && state->useRegionMask) ? 1.0f : 0.0f;
+        SDL_PushGPUFragmentUniformData(cmd, 0, &material, sizeof(MaterialParams));
+
+        for (int i = 0; i < MODEL_TEXTURE_COUNT; i++) {
+            bindings[i] = (SDL_GPUTextureSamplerBinding){.texture = mat->textures[i], .sampler = state->sampler};
+        }
+        SDL_BindGPUFragmentSamplers(pass, 0, bindings, MODEL_TEXTURE_COUNT + 1);
+
+        SDL_DrawGPUIndexedPrimitives(pass, sub->indexCount, 1, sub->firstIndex, 0, 0);
+    }
 }
 
 SDL_AppResult SDL_AppIterate(void* appstate) {
@@ -591,6 +684,10 @@ SDL_AppResult SDL_AppIterate(void* appstate) {
     Uint64 now = SDL_GetTicks();
     float dt = (float)(now - state->lastTicks) / 1000.0f;
     state->lastTicks = now;
+    if (!state->animPaused) {
+        state->animTime += dt;
+    }
+    modelComputeJoints(&state->model, state->clip, state->animTime, state->joints);
     if (state->autoSpin) {
         rotateModel(state, dt * 0.6f, (vec3){0.0f, 1.0f, 0.0f});  /* radians per second */
     }
@@ -686,6 +783,16 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
     case SDL_EVENT_KEY_DOWN:
         if (event->key.key == SDLK_R) {
             resetView(state);
+        } else if (event->key.key == SDLK_N && state->model.clipCount > 0) {
+            /* Cycle through the clips and the rest pose (-1) */
+            int count = (int)state->model.clipCount + 1;
+            int step = (event->key.mod & SDL_KMOD_SHIFT) ? -1 : 1;
+            state->clip = ((state->clip + 1 + step + count) % count) - 1;
+            state->animTime = 0.0f;
+            SDL_Log("clip: %s", state->clip >= 0 ? state->model.clips[state->clip].name : "rest pose");
+        } else if (event->key.key == SDLK_P) {
+            state->animPaused = !state->animPaused;
+            SDL_Log("animation %s", state->animPaused ? "paused" : "playing");
         } else if (event->key.key == SDLK_SPACE) {
             state->autoSpin = !state->autoSpin;
         } else if (event->key.key >= SDLK_1 && event->key.key < SDLK_1 + (SDL_Keycode)state->lightCount) {
